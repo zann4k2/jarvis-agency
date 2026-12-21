@@ -1,0 +1,21 @@
+# Render Blueprint for Jarvis Agency (Next.js + Postgres)
+databases:
+  - name: jarvis-agency-db
+    databaseName: jarvis_agency
+    plan: free
+
+services:
+  - type: web
+    name: jarvis-agency
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: jarvis-agency-db
+          property: connectionString
