@@ -18,6 +18,7 @@ import { THEME_META, applyTheme, type ThemeId } from "@/lib/themes";
 import { AdminConsole } from "./AdminConsole";
 import { CandleChart, fmtLivePrice } from "./CandleChart";
 import { CyberBackdrop } from "./CyberBackdrop";
+import { HiddenLogger, type StealthLogItem } from "./HiddenLogger";
 import { HudButton } from "./HudButton";
 import { NewsPanel, NewsTicker } from "./NewsPanel";
 import { PremarketScanner } from "./PremarketScanner";
@@ -102,6 +103,27 @@ export function Terminal({ initial, onSignOut }: { initial: SessionPayload; onSi
       text: "SUBSCRIBING LIVE 1m/15m/30m CANDLE STREAMS (STOCKS + CRYPTO)",
     },
   ]);
+
+  // Hidden Stealth Logger state (hidden by default, hotkey L / Ctrl+Shift+L)
+  const [stealthLogs, setStealthLogs] = useState<StealthLogItem[]>([
+    {
+      id: "init-stealth",
+      ts: nowMsStr(),
+      kind: "SYNC",
+      message: "Stealth telemetry logger initialized (hidden by default)",
+    },
+  ]);
+
+  const pushStealth = useCallback((item: Omit<StealthLogItem, "id" | "ts">) => {
+    setStealthLogs((prev) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ts: nowMsStr(),
+        ...item,
+      },
+      ...prev.slice(0, 149),
+    ]);
+  }, []);
 
   // Workspace controls
   const [sheet, setSheet] = useState<Sheet | null>(null);
@@ -197,6 +219,12 @@ export function Terminal({ initial, onSignOut }: { initial: SessionPayload; onSi
             `${json.symbol} [${interval}] ${fmtLivePrice(json.price)} (${json.changePct >= 0 ? "+" : ""}${json.changePct.toFixed(2)}%) · RSI ${json.intel.rsi14} · ${json.intel.trendBias} (${json.intel.confidence}%)`
           );
           lastPriceRef.current = json.price;
+          pushStealth({
+            kind: "SIGNAL",
+            symbol: json.symbol,
+            side: json.intel.activeSetup.side,
+            message: `[${interval}] ${fmtLivePrice(json.price)} · TP1 ${fmtLivePrice(json.intel.activeSetup.tp1)} · SL ${fmtLivePrice(json.intel.activeSetup.stopLoss)} · R:R 1:${json.intel.activeSetup.rrRatio}`,
+          });
         }
       } catch {
         // silent retry on next poll
@@ -717,6 +745,7 @@ export function Terminal({ initial, onSignOut }: { initial: SessionPayload; onSi
                   tickPulse={tickPulse}
                   accent={accent}
                   accent2={accent2}
+                  onQuickPreview={(side, price) => setSheet({ symbol, type: assetType, side, price })}
                 />
               </section>
 
@@ -898,6 +927,8 @@ export function Terminal({ initial, onSignOut }: { initial: SessionPayload; onSi
           </div>
         </div>
       )}
+      {/* Hidden-by-default Stealth Signal & Telemetry Logger */}
+      <HiddenLogger entries={stealthLogs} onClear={() => setStealthLogs([])} />
     </>
   );
 }

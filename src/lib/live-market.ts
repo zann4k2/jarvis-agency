@@ -12,13 +12,51 @@ export interface Candle {
   volume: number;
 }
 
+export interface ChartMarker {
+  index: number;
+  time: number;
+  price: number;
+  side: "BUY" | "SELL";
+  setup: "LONG" | "SHORT";
+  reason: string;
+}
+
+export interface ActiveSetup {
+  side: "LONG" | "SHORT";
+  entry: number;
+  tp1: number;
+  tp2: number;
+  stopLoss: number;
+  rrRatio: number;
+  confidence: number;
+  reason: string;
+}
+
+export interface PriceProjection {
+  points: number[]; // 8 forward projected closes
+  upper: number[];  // upper ATR cone
+  lower: number[];  // lower ATR cone
+  targetPrice: number;
+  stopPrice: number;
+}
+
 export interface TechnicalIntel {
   ema9: number[];
   ema21: number[];
   vwap: number[];
+  bbUpper: number[];
+  bbMiddle: number[];
+  bbLower: number[];
+  macdLine: number[];
+  macdSignal: number[];
+  macdHist: number[];
+  rsiSeries: number[];
   lastEma9: number;
   lastEma21: number;
   lastVwap: number;
+  lastMacd: number;
+  lastMacdSignal: number;
+  lastMacdHist: number;
   rsi14: number;
   volatilityPct: number;
   support: number;
@@ -28,6 +66,9 @@ export interface TechnicalIntel {
   trendBias: "BULLISH" | "BEARISH" | "CONSOLIDATION";
   confidence: number;
   signals: string[];
+  markers: ChartMarker[];
+  activeSetup: ActiveSetup;
+  projection: PriceProjection;
 }
 
 export interface LiveCandlesResponse {
@@ -128,7 +169,7 @@ export function inferAssetType(symbol: string, explicit?: string | null): AssetT
   return "stock";
 }
 
-// ─── Technical Intel Calculator (shared server + client) ─────────────────────
+// ─── Pro Technical Intel Calculator (shared server + client) ─────────────────
 
 function calcEma(values: number[], period: number): number[] {
   if (values.length === 0) return [];
@@ -152,28 +193,55 @@ function calcVwap(candles: Candle[]): number[] {
   });
 }
 
-function calcRsi14(closes: number[]): number {
-  if (closes.length < 3) return 50;
-  const period = Math.min(14, closes.length - 1);
-  let gains = 0;
-  let losses = 0;
-  for (let i = 1; i <= period; i++) {
-    const diff = closes[i] - closes[i - 1];
-    if (diff >= 0) gains += diff;
-    else losses -= diff;
+function calcBollinger(closes: number[], period = 20, mult = 2): { upper: number[]; middle: number[]; lower: number[] } {
+  const upper: number[] = [];
+  const middle: number[] = [];
+  const lower: number[] = [];
+  for (let i = 0; i < closes.length; i++) {
+    const start = Math.max(0, i - period + 1);
+    const slice = closes.slice(start, i + 1);
+    const mean = slice.reduce((a, b) => a + b, 0) / slice.length;
+    const variance = slice.reduce((a, b) => a + (b - mean) ** 2, 0) / slice.length;
+    const sd = Math.sqrt(variance);
+    middle.push(mean);
+    upper.push(mean + mult * sd);
+    lower.push(mean - mult * sd);
   }
-  let avgGain = gains / period;
-  let avgLoss = losses / period;
-  for (let i = period + 1; i < closes.length; i++) {
+  return { upper, middle, lower };
+}
+
+function calcMacd(closes: number[]): { line: number[]; signal: number[]; hist: number[] } {
+  const ema12 = calcEma(closes, 12);
+  const ema26 = calcEma(closes, 26);
+  const line = closes.map((_, i) => (ema12[i] ?? 0) - (ema26[i] ?? 0));
+  const signal = calcEma(line, 9);
+  const hist = line.map((v, i) => v - (signal[i] ?? 0));
+  return { line, signal, hist };
+}
+
+function calcRsiSeries(closes: number[], period = 14): number[] {
+  if (closes.length === 0) return [];
+  const out: number[] = [50];
+  let avgGain = 0;
+  let avgLoss = 0;
+  for (let i = 1; i < closes.length; i++) {
     const diff = closes[i] - closes[i - 1];
     const g = diff > 0 ? diff : 0;
     const l = diff < 0 ? -diff : 0;
-    avgGain = (avgGain * (period - 1) + g) / period;
-    avgLoss = (avgLoss * (period - 1) + l) / period;
+    if (i <= period) {
+      avgGain += g / period;
+      avgLoss += l / period;
+    } else {
+      avgGain = (avgGain * (period - 1) + g) / period;
+      avgLoss = (avgLoss * (period - 1) + l) / period;
+    }
+    if (avgLoss === 0) out.push(avgGain === 0 ? 50 : 92);
+    else {
+      const rs = avgGain / avgLoss;
+      out.push(Math.max(4, Math.min(96, 100 - 100 / (1 + rs))));
+    }
   }
-  if (avgLoss === 0) return avgGain === 0 ? 50 : 95;
-  const rs = avgGain / avgLoss;
-  return Math.max(0, Math.min(100, 100 - 100 / (1 + rs)));
+  return out;
 }
 
 export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
@@ -182,9 +250,19 @@ export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
       ema9: [],
       ema21: [],
       vwap: [],
+      bbUpper: [],
+      bbMiddle: [],
+      bbLower: [],
+      macdLine: [],
+      macdSignal: [],
+      macdHist: [],
+      rsiSeries: [],
       lastEma9: 0,
       lastEma21: 0,
       lastVwap: 0,
+      lastMacd: 0,
+      lastMacdSignal: 0,
+      lastMacdHist: 0,
       rsi14: 50,
       volatilityPct: 0,
       support: 0,
@@ -194,6 +272,18 @@ export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
       trendBias: "CONSOLIDATION",
       confidence: 50,
       signals: ["AWAITING TICKS"],
+      markers: [],
+      activeSetup: {
+        side: "LONG",
+        entry: 0,
+        tp1: 0,
+        tp2: 0,
+        stopLoss: 0,
+        rrRatio: 2.0,
+        confidence: 50,
+        reason: "Awaiting live candle sync",
+      },
+      projection: { points: [], upper: [], lower: [], targetPrice: 0, stopPrice: 0 },
     };
   }
 
@@ -201,13 +291,20 @@ export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
   const ema9 = calcEma(closes, 9);
   const ema21 = calcEma(closes, 21);
   const vwap = calcVwap(candles);
+  const bb = calcBollinger(closes, 20, 2);
+  const macd = calcMacd(closes);
+  const rsiSeries = calcRsiSeries(closes, 14);
+
   const last = candles[candles.length - 1];
   const lastEma9 = ema9[ema9.length - 1];
   const lastEma21 = ema21[ema21.length - 1];
   const lastVwap = vwap[vwap.length - 1];
-  const rsi14 = calcRsi14(closes);
+  const lastMacd = macd.line[macd.line.length - 1] ?? 0;
+  const lastMacdSignal = macd.signal[macd.signal.length - 1] ?? 0;
+  const lastMacdHist = macd.hist[macd.hist.length - 1] ?? 0;
+  const rsi14 = rsiSeries[rsiSeries.length - 1] ?? 50;
 
-  // ATR-14 volatility %
+  // ATR-14 volatility
   const atrWindow = candles.slice(-15);
   let trSum = 0;
   for (let i = 1; i < atrWindow.length; i++) {
@@ -220,7 +317,7 @@ export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
     );
     trSum += tr;
   }
-  const atr = atrWindow.length > 1 ? trSum / (atrWindow.length - 1) : last.high - last.low;
+  const atr = atrWindow.length > 1 ? trSum / (atrWindow.length - 1) : Math.max(last.close * 0.003, last.high - last.low);
   const volatilityPct = last.close > 0 ? (atr / last.close) * 100 : 0;
 
   // Support / Resistance from last 45 candles
@@ -244,68 +341,152 @@ export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
   const totalVol = buyVol + sellVol;
   const volumeDeltaPct = totalVol > 0 ? ((buyVol - sellVol) / totalVol) * 100 : 0;
 
+  // BUY/SELL & LONG/SHORT Markers along the candle series
+  const markers: ChartMarker[] = [];
+  let lastMarkerIdx = -10;
+  for (let i = 2; i < candles.length; i++) {
+    if (i - lastMarkerIdx < 5) continue;
+    const prevDiff = ema9[i - 1] - ema21[i - 1];
+    const curDiff = ema9[i] - ema21[i];
+    const macdCrossUp = macd.hist[i - 1] <= 0 && macd.hist[i] > 0;
+    const macdCrossDn = macd.hist[i - 1] >= 0 && macd.hist[i] < 0;
+    const c = candles[i];
+
+    if ((prevDiff <= 0 && curDiff > 0) || (macdCrossUp && c.close >= vwap[i] && rsiSeries[i] < 68)) {
+      markers.push({
+        index: i,
+        time: c.time,
+        price: c.low,
+        side: "BUY",
+        setup: "LONG",
+        reason: prevDiff <= 0 && curDiff > 0 ? "EMA9/21 BULL CROSS" : "MACD+VWAP LONG",
+      });
+      lastMarkerIdx = i;
+    } else if ((prevDiff >= 0 && curDiff < 0) || (macdCrossDn && c.close <= vwap[i] && rsiSeries[i] > 32)) {
+      markers.push({
+        index: i,
+        time: c.time,
+        price: c.high,
+        side: "SELL",
+        setup: "SHORT",
+        reason: prevDiff >= 0 && curDiff < 0 ? "EMA9/21 BEAR CROSS" : "MACD+VWAP SHORT",
+      });
+      lastMarkerIdx = i;
+    }
+  }
+
   // Momentum & Trend Scoring
   let score = 0;
   const signals: string[] = [];
 
   const emaDiffPct = lastEma21 > 0 ? ((lastEma9 - lastEma21) / lastEma21) * 100 : 0;
-  if (emaDiffPct > 0.04) {
-    score += 28;
-    signals.push("EMA9 > EMA21 BULL");
-  } else if (emaDiffPct < -0.04) {
-    score -= 28;
-    signals.push("EMA9 < EMA21 BEAR");
+  if (emaDiffPct > 0.03) {
+    score += 26;
+    signals.push("EMA9 > EMA21 LONG");
+  } else if (emaDiffPct < -0.03) {
+    score -= 26;
+    signals.push("EMA9 < EMA21 SHORT");
   }
 
   if (last.close > lastVwap) {
-    score += 22;
+    score += 20;
     signals.push("ABOVE VWAP");
   } else if (last.close < lastVwap) {
-    score -= 22;
+    score -= 20;
     signals.push("BELOW VWAP");
   }
 
-  if (rsi14 >= 68) {
-    score += 12;
-    signals.push("RSI OVERBOUGHT");
-  } else if (rsi14 >= 54) {
-    score += 20;
-    signals.push("RSI MOMENTUM");
-  } else if (rsi14 <= 32) {
-    score -= 12;
-    signals.push("RSI OVERSOLD");
-  } else if (rsi14 <= 46) {
-    score -= 20;
-    signals.push("RSI WEAKNESS");
-  }
-
-  if (volumeDeltaPct > 18) {
+  if (lastMacdHist > 0) {
     score += 18;
-    signals.push("BUY VOL SURGE");
-  } else if (volumeDeltaPct < -18) {
+    signals.push("MACD BULL HIST");
+  } else if (lastMacdHist < 0) {
     score -= 18;
-    signals.push("SELL VOL PRESSURE");
+    signals.push("MACD BEAR HIST");
   }
 
-  const avgVol = totalVol / Math.max(1, volSlice.length);
-  if (last.volume > avgVol * 1.6) {
-    signals.push("ACTIVE TICK SPIKE");
+  if (rsi14 >= 68) {
+    score += 8;
+    signals.push("RSI OVERBOUGHT");
+  } else if (rsi14 >= 53) {
+    score += 16;
+    signals.push("RSI BULL ZONE");
+  } else if (rsi14 <= 32) {
+    score -= 8;
+    signals.push("RSI OVERSOLD");
+  } else if (rsi14 <= 47) {
+    score -= 16;
+    signals.push("RSI BEAR ZONE");
+  }
+
+  if (volumeDeltaPct > 15) {
+    score += 16;
+    signals.push("BUY VOL SURGE");
+  } else if (volumeDeltaPct < -15) {
+    score -= 16;
+    signals.push("SELL VOL PRESSURE");
   }
 
   const momentumScore = Math.max(-100, Math.min(100, Math.round(score)));
   const trendBias: TechnicalIntel["trendBias"] =
-    momentumScore >= 20 ? "BULLISH" : momentumScore <= -20 ? "BEARISH" : "CONSOLIDATION";
-  const confidence = Math.min(97, Math.max(52, Math.round(54 + Math.abs(momentumScore) * 0.43)));
+    momentumScore >= 18 ? "BULLISH" : momentumScore <= -18 ? "BEARISH" : "CONSOLIDATION";
+  const confidence = Math.min(97, Math.max(54, Math.round(56 + Math.abs(momentumScore) * 0.4)));
 
   if (signals.length === 0) signals.push("RANGE EQUILIBRIUM");
+
+  // Active LONG / SHORT Setup & Forward 8-bar Price Projection Cone
+  const isLong = momentumScore >= 0;
+  const side: "LONG" | "SHORT" = isLong ? "LONG" : "SHORT";
+  const safeAtr = Math.max(atr, last.close * 0.0025);
+  const entry = last.close;
+  const stopLoss = isLong ? Math.max(0.0001, entry - safeAtr * 1.45) : entry + safeAtr * 1.45;
+  const tp1 = isLong ? entry + safeAtr * 2.2 : Math.max(0.0001, entry - safeAtr * 2.2);
+  const tp2 = isLong ? entry + safeAtr * 3.6 : Math.max(0.0001, entry - safeAtr * 3.6);
+  const risk = Math.abs(entry - stopLoss);
+  const reward = Math.abs(tp2 - entry);
+  const rrRatio = Number((reward / Math.max(1e-9, risk)).toFixed(2));
+
+  const activeSetup: ActiveSetup = {
+    side,
+    entry,
+    tp1,
+    tp2,
+    stopLoss,
+    rrRatio,
+    confidence,
+    reason: signals.slice(0, 2).join(" + "),
+  };
+
+  // 8-bar forward projection trajectory + ATR volatility cone
+  const dir = isLong ? 1 : -1;
+  const driftPerBar = dir * safeAtr * (0.18 + (Math.abs(momentumScore) / 100) * 0.28);
+  const points: number[] = [];
+  const upper: number[] = [];
+  const lower: number[] = [];
+  for (let step = 1; step <= 8; step++) {
+    const center = Math.max(0.0001, entry + driftPerBar * step);
+    const cone = safeAtr * Math.sqrt(step) * 0.72;
+    points.push(center);
+    upper.push(center + cone);
+    lower.push(Math.max(0.0001, center - cone));
+  }
 
   return {
     ema9,
     ema21,
     vwap,
+    bbUpper: bb.upper,
+    bbMiddle: bb.middle,
+    bbLower: bb.lower,
+    macdLine: macd.line,
+    macdSignal: macd.signal,
+    macdHist: macd.hist,
+    rsiSeries,
     lastEma9,
     lastEma21,
     lastVwap,
+    lastMacd: Number(lastMacd.toFixed(4)),
+    lastMacdSignal: Number(lastMacdSignal.toFixed(4)),
+    lastMacdHist: Number(lastMacdHist.toFixed(4)),
     rsi14: Number(rsi14.toFixed(1)),
     volatilityPct: Number(volatilityPct.toFixed(2)),
     support,
@@ -315,6 +496,15 @@ export function computeTechnicalIntel(candles: Candle[]): TechnicalIntel {
     trendBias,
     confidence,
     signals: signals.slice(0, 4),
+    markers: markers.slice(-14),
+    activeSetup,
+    projection: {
+      points,
+      upper,
+      lower,
+      targetPrice: tp1,
+      stopPrice: stopLoss,
+    },
   };
 }
 
@@ -377,8 +567,6 @@ async function fetchText(url: string, timeoutMs = 6000): Promise<string> {
   }
 }
 
-// ─── Deterministic Fallback Candles (only if all live APIs fail) ─────────────
-
 function fallbackCandles(symbol: string, interval: CandleInterval): Candle[] {
   let seed = 0;
   for (const ch of symbol) seed = (seed * 31 + ch.charCodeAt(0)) % 9973;
@@ -405,8 +593,6 @@ function fallbackCandles(symbol: string, interval: CandleInterval): Candle[] {
   }
   return out;
 }
-
-// ─── Yahoo Finance v8 Chart Fetcher (Stocks & Crypto Fallback) ───────────────
 
 interface YahooChartPayload {
   chart?: {
@@ -487,8 +673,6 @@ async function fetchYahooCandles(yahooSymbol: string, interval: CandleInterval):
   };
 }
 
-// ─── Crypto Live Fetchers (Binance US -> Coinbase Exchange -> Yahoo) ─────────
-
 async function fetchBinanceUsCandles(sym: string, interval: CandleInterval): Promise<Candle[]> {
   for (const quote of ["USD", "USDT"]) {
     try {
@@ -512,11 +696,10 @@ async function fetchBinanceUsCandles(sym: string, interval: CandleInterval): Pro
 }
 
 async function fetchCoinbaseCandles(sym: string, interval: CandleInterval): Promise<Candle[]> {
-  const gran = interval === "1m" ? 60 : 900; // Coinbase supports 60, 300, 900, 3600
+  const gran = interval === "1m" ? 60 : 900;
   const url = `https://api.exchange.coinbase.com/products/${sym}-USD/candles?granularity=${gran}`;
   const rows = await fetchJson<Array<[number, number, number, number, number, number]>>(url, 4500);
   if (!Array.isArray(rows) || rows.length < 5) throw new Error("Coinbase empty");
-  // Coinbase returns newest-first: [time, low, high, open, close, volume]
   const asc = rows
     .map((r) => ({ time: r[0], low: r[1], high: r[2], open: r[3], close: r[4], volume: r[5] }))
     .sort((a, b) => a.time - b.time);
@@ -606,7 +789,6 @@ export async function getLiveCandles(
     );
   }
 
-  // Stock path
   try {
     const yh = await fetchYahooCandles(cleanSym, interval);
     const intel = computeTechnicalIntel(yh.candles);
@@ -656,13 +838,7 @@ export async function getLiveCandles(
   }
 }
 
-// ─── Premarket & Intraday Scanner + Multi-Symbol Quotes ──────────────────────
-
-async function fetchOneScannerItem(
-  symbol: string,
-  name: string,
-  type: AssetType
-): Promise<PremarketItem> {
+async function fetchOneScannerItem(symbol: string, name: string, type: AssetType): Promise<PremarketItem> {
   const yahooSym = type === "crypto" ? `${symbol}-USD` : symbol;
   try {
     const yh = await fetchYahooCandles(yahooSym, "15m");
@@ -680,9 +856,10 @@ async function fetchOneScannerItem(
       tags.push("PREMARKET MOVER");
     }
     if (relVolume >= 1.6) tags.push("VOL SURGE");
-    if (intel.trendBias === "BULLISH" && yh.changePct > 0.8) tags.push("BREAKOUT");
+    if (intel.trendBias === "BULLISH" && yh.changePct > 0.8) tags.push("LONG BREAKOUT");
+    if (intel.trendBias === "BEARISH" && yh.changePct < -0.8) tags.push("SHORT SETUP");
     if (intel.rsi14 <= 34) tags.push("OVERSOLD");
-    if (tags.length === 0) tags.push(intel.trendBias === "BULLISH" ? "BULL BIAS" : intel.trendBias === "BEARISH" ? "BEAR BIAS" : "ACTIVE");
+    if (tags.length === 0) tags.push(intel.activeSetup.side === "LONG" ? "LONG BIAS" : "SHORT BIAS");
 
     return {
       symbol,
@@ -782,8 +959,6 @@ export async function getLiveQuotes(symbols?: string[]): Promise<{ updatedAt: st
 
   return { updatedAt: scan.updatedAt, quotes };
 }
-
-// ─── Live News RSS Aggregator ────────────────────────────────────────────────
 
 function decodeXml(str: string): string {
   return str
